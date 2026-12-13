@@ -18,7 +18,15 @@ HTTP:
   GET  /img/<id>.png   serve a generated image
   GET  /config         current config + available models
   POST /config         update config (JSON body)
-  POST /edit           img2img: raw image body, ?prompt=&strength=&steps=
+  POST /edit           edit an image: raw image body, ?prompt=&strength=&steps=
+                       (FLUX instruction edit when edit_engine="flux", else SD img2img)
+  POST /instruct       FLUX instruction edit: raw image body,
+                       ?prompt=&model=klein2|klein3&steps=&size=&preserve=1|0&seed=
+  POST /generate /inpaint /outpaint /lineart   (SD pipelines)
+
+Instruction edits (instruct-edit-v1) use FLUX.2 Klein 4B (fast) or FLUX.3 Klein
+(quality). After the model runs, every pixel it didn't really change is pasted
+back from the original upload, so untouched areas stay pixel-identical.
 
 Author: Alex Stan
 """
@@ -29,6 +37,7 @@ import json
 import time
 import uuid
 import glob
+import gc
 import logging
 import threading
 from datetime import datetime, timezone
@@ -86,6 +95,26 @@ OUTPAINT_CAP = int(os.getenv("OUTPAINT_CAP", "768"))   # max long side of the ex
 CONTROLNET_MODEL_ID = os.getenv("IMAGE_CONTROLNET_MODEL", "lllyasviel/control_v11p_sd15_lineart")
 LINEART_STEPS = int(os.getenv("LINEART_STEPS", "8"))
 
+# ============================================================================
+# INSTRUCTION EDIT MODELS (instruct-edit-v1) — "change the shirt to red".
+# These take the image + an instruction and redraw only what was asked; then
+# preserve_unchanged() pastes every untouched pixel back from the original.
+# Only one is held in RAM at a time (bf16: Klein 2 ~16GB, Klein 3 ~20GB).
+# ============================================================================
+EDIT_MODELS = {
+    "klein2": {"label": "FLUX.2 Klein 4B (fast)",
+               "id": os.getenv("EDIT_KLEIN2_MODEL", "black-forest-labs/FLUX.2-klein-4B"),
+               "kind": "flux2", "steps": 4, "guidance": 1.0, "max_steps": 12},
+    "klein3": {"label": "FLUX.3 Klein (quality, slow)",
+               "id": os.getenv("EDIT_KLEIN3_MODEL", "black-forest-labs/flux-3-image-klein"),
+               "kind": "flux3", "steps": 16, "guidance": None, "max_steps": 24},
+}
+EDIT_DTYPE = os.getenv("EDIT_DTYPE", "bfloat16")          # bfloat16 | float32
+EDIT_SIZES = (512, 640, 768, 1024)                         # long side the model works at
+EDIT_OUT_CAP = int(os.getenv("EDIT_OUT_CAP", "2048"))      # long side of the returned image
+PRESERVE_THRESHOLD = int(os.getenv("PRESERVE_THRESHOLD", "20"))     # 0-255 per-pixel change
+PRESERVE_MAX_FRAC = float(os.getenv("PRESERVE_MAX_FRAC", "0.6"))    # above this = global edit
+
 os.makedirs(OUT_DIR, exist_ok=True)
 
 # ============================================================================
@@ -101,6 +130,12 @@ CFG = {
     "outpaint_steps": INPAINT_STEPS,
     "outpaint_amount": float(os.getenv("OUTPAINT_AMOUNT", "0.4")),
     "line_lock": os.getenv("LINE_LOCK", "false").lower() in ("1", "true", "yes"),
+    # instruct-edit-v1
+    "edit_engine": os.getenv("EDIT_ENGINE", "flux"),       # flux = instruction edit, sd = old img2img
+    "edit_model": os.getenv("EDIT_MODEL_KEY", "klein2"),
+    "edit_steps": None,                                    # None = the edit model's default
+    "edit_size": int(os.getenv("EDIT_SIZE", "768")),
+    "preserve": os.getenv("EDIT_PRESERVE", "true").lower() in ("1", "true", "yes"),
 }
 
 
@@ -114,6 +149,12 @@ def load_config():
                 CFG[k] = saved[k]
         if CFG["model_key"] not in MODELS:
             CFG["model_key"] = DEFAULT_MODEL_KEY
+        if CFG["edit_model"] not in EDIT_MODELS:
+            CFG["edit_model"] = "klein2"
+        if CFG["edit_engine"] not in ("flux", "sd"):
+            CFG["edit_engine"] = "flux"
+        if CFG["edit_size"] not in EDIT_SIZES:
+            CFG["edit_size"] = 768
         logger.info("Loaded persisted config: %s", CFG)
     except FileNotFoundError:
         pass
@@ -207,13 +248,21 @@ def _load_img2img_pipe():
 
 
 def reset_pipes():
-    """Drop the resident pipelines so the next load picks up new config."""
-    global _pipe, _img2img_pipe
+    """Drop the resident SD pipelines so the next load picks up new config.
+    (The FLUX edit pipeline is separate: see unload_edit_pipe.)"""
+    global _pipe, _img2img_pipe, _inpaint_pipe, _controlnet_pipe, _cn_inpaint_pipe
     with _pipe_lock:
         _pipe = None
     with _img2img_lock:
         _img2img_pipe = None
+    with _inpaint_lock:
+        _inpaint_pipe = None
+    with _controlnet_lock:
+        _controlnet_pipe = None
+    with _cn_inpaint_lock:
+        _cn_inpaint_pipe = None
     READY.clear()
+    gc.collect()
 
 
 def reload_async():
@@ -593,6 +642,214 @@ def generate_lineart(prompt, image_bytes, steps=None):
     return image_id, path
 
 
+# ============================================================================
+# instruct-edit-v1: FLUX Klein instruction editing + pixel restoration
+# ============================================================================
+_edit_pipe = None
+_edit_pipe_key = None
+_edit_lock = threading.Lock()
+
+
+def cur_edit_model():
+    return EDIT_MODELS.get(CFG["edit_model"], EDIT_MODELS["klein2"])
+
+
+def cur_edit_steps(model=None):
+    m = model or cur_edit_model()
+    n = int(CFG["edit_steps"]) if CFG["edit_steps"] else int(m["steps"])
+    return max(1, min(int(m["max_steps"]), n))
+
+
+def unload_edit_pipe():
+    """Free the resident FLUX edit model (they are big; only one at a time)."""
+    global _edit_pipe, _edit_pipe_key
+    with _edit_lock:
+        _edit_pipe = None
+        _edit_pipe_key = None
+    gc.collect()
+
+
+def _load_edit_pipe(key):
+    """Load the requested FLUX edit model once, keep resident until switched."""
+    global _edit_pipe, _edit_pipe_key
+    with _edit_lock:
+        if _edit_pipe is not None and _edit_pipe_key == key:
+            return _edit_pipe
+        _edit_pipe = None
+        _edit_pipe_key = None
+        gc.collect()
+        m = EDIT_MODELS[key]
+        if m["kind"] == "flux3":
+            # Klein 3 is ~20GB resident: make room by dropping the SD pipelines
+            # (they reload on their own the next time they're used).
+            reset_pipes()
+        import torch
+        torch.set_num_threads(IMAGE_THREADS)
+        dtype = torch.float32 if EDIT_DTYPE == "float32" else torch.bfloat16
+        logger.info("Loading edit model %s (%s, %s; first use downloads it)...",
+                    m["label"], m["id"], EDIT_DTYPE)
+        t0 = time.time()
+        if m["kind"] == "flux2":
+            from diffusers import Flux2KleinPipeline
+            p = Flux2KleinPipeline.from_pretrained(m["id"], dtype=dtype)
+            p.set_progress_bar_config(disable=True)
+        else:
+            # FLUX.3 Klein ships as a Diffusers modular pipeline. Its 9B prompt
+            # upsampler is dropped: too big/slow for CPU, and edit instructions
+            # don't need rewriting.
+            from diffusers import ModularPipeline
+            blocks = ModularPipeline.from_pretrained(m["id"]).blocks
+            if "prompt_upsampler" in blocks.sub_blocks:
+                blocks.sub_blocks.pop("prompt_upsampler")
+            p = blocks.init_pipeline(m["id"])
+            p.load_components(dtype={"vae": torch.float32, "default": dtype})
+        _edit_pipe = p
+        _edit_pipe_key = key
+        logger.info("Edit model ready in %.1fs", time.time() - t0)
+        return _edit_pipe
+
+
+_safety = None
+_safety_lock = threading.Lock()
+
+
+def _edit_flagged_nsfw(img):
+    """FLUX has no built-in checker, so when the safety filter is on (the
+    default) run the same SD safety checker the other pipelines use."""
+    global _safety
+    if CFG["nsfw"]:
+        return False
+    import torch
+    with _safety_lock:
+        if _safety is None:
+            from diffusers.pipelines.stable_diffusion.safety_checker import StableDiffusionSafetyChecker
+            from transformers import CLIPImageProcessor
+            _safety = (
+                StableDiffusionSafetyChecker.from_pretrained(
+                    os.getenv("SAFETY_MODEL", "CompVis/stable-diffusion-safety-checker")),
+                CLIPImageProcessor.from_pretrained(
+                    os.getenv("SAFETY_FEATURES", "openai/clip-vit-base-patch32")),
+            )
+        checker, feats = _safety
+    inp = feats(images=[img], return_tensors="pt")
+    arr = np.asarray(img, dtype=np.float32)[None] / 255.0
+    with torch.no_grad():
+        _, flags = checker(images=arr, clip_input=inp.pixel_values)
+    return bool(flags and any(flags))
+
+
+def _r16(x):
+    """Round to nearest multiple of 16 (FLUX latent grid), min 16."""
+    return max(16, int(round(x / 16)) * 16)
+
+
+def preserve_unchanged(orig, src, out, threshold=None, max_frac=None):
+    """Paste every pixel the model didn't really change back from the original.
+
+    orig: the uploaded image (full resolution)
+    src:  orig resized to the model's working size
+    out:  the model's edit, same size as src
+    Returns (final_image, changed_fraction, restored_bool). The final image is the
+    original's size (long side capped at EDIT_OUT_CAP), so untouched areas keep
+    their full original detail. If most of the picture changed (a global edit like
+    "make it night"), the model output is returned as-is.
+    """
+    from PIL import Image, ImageFilter
+    thr = PRESERVE_THRESHOLD if threshold is None else threshold
+    mf = PRESERVE_MAX_FRAC if max_frac is None else max_frac
+    a = np.asarray(src.convert("RGB"), dtype=np.int16)
+    b = np.asarray(out.convert("RGB"), dtype=np.int16)
+    diff = np.abs(a - b).max(axis=2).astype(np.uint8)
+    # blur first so VAE grain/edge shimmer doesn't count as a change
+    d = Image.fromarray(diff).filter(ImageFilter.GaussianBlur(2.5))
+    m = Image.fromarray(((np.asarray(d) > thr) * 255).astype(np.uint8))
+    m = m.filter(ImageFilter.MinFilter(3)).filter(ImageFilter.MaxFilter(3))  # drop specks
+    frac = float((np.asarray(m) > 0).mean())
+
+    ow, oh = orig.size
+    if max(ow, oh) > EDIT_OUT_CAP:
+        s = EDIT_OUT_CAP / max(ow, oh)
+        fw, fh = max(1, round(ow * s)), max(1, round(oh * s))
+    else:
+        fw, fh = ow, oh
+    out_up = out.convert("RGB").resize((fw, fh), Image.LANCZOS)
+    if frac > mf:
+        return out_up, frac, False
+    # grow the change region a little and feather it so seams don't show
+    w, h = m.size
+    grow = max(3, int(0.012 * max(w, h))) | 1
+    m = m.filter(ImageFilter.MaxFilter(grow)).filter(ImageFilter.GaussianBlur(grow / 2))
+    m_up = m.resize((fw, fh), Image.BILINEAR)
+    base = orig.convert("RGB")
+    if base.size != (fw, fh):
+        base = base.resize((fw, fh), Image.LANCZOS)
+    return Image.composite(out_up, base, m_up), frac, True
+
+
+def generate_instruct(prompt, image_bytes, steps=None, model_key=None,
+                      preserve=None, size=None, seed=None):
+    """Instruction edit: change only what the prompt asks for.
+    Returns (image_id, path, info_dict) or raises."""
+    key = model_key if model_key in EDIT_MODELS else CFG["edit_model"]
+    m = EDIT_MODELS[key]
+    keep = CFG["preserve"] if preserve is None else bool(preserve)
+    try:
+        cap = int(size) if size else int(CFG["edit_size"])
+    except (TypeError, ValueError):
+        cap = int(CFG["edit_size"])
+    cap = cap if cap in EDIT_SIZES else 768
+    if steps:
+        try:
+            n_steps = max(1, min(int(m["max_steps"]), int(steps)))
+        except (TypeError, ValueError):
+            n_steps = cur_edit_steps(m)
+    else:
+        n_steps = cur_edit_steps(m)
+    from PIL import Image, ImageOps
+    orig = ImageOps.exif_transpose(Image.open(io.BytesIO(image_bytes))).convert("RGB")
+    ow, oh = orig.size
+    if ow >= oh:
+        w, h = _r16(cap), _r16(cap * oh / ow)
+    else:
+        w, h = _r16(cap * ow / oh), _r16(cap)
+    src = orig.resize((w, h), Image.LANCZOS)
+    reap_old()
+    with GEN_LOCK:
+        pipe = _load_edit_pipe(key)
+        import torch
+        gen = torch.Generator().manual_seed(int(seed) if seed is not None
+                                            else int(time.time()) & 0x7FFFFFFF)
+        t0 = time.time()
+        with torch.no_grad():
+            if m["kind"] == "flux2":
+                out = pipe(prompt=prompt, image=src, height=h, width=w,
+                           num_inference_steps=n_steps, guidance_scale=m["guidance"],
+                           generator=gen).images[0]
+            else:
+                out = pipe(prompt=prompt, image=src, height=h, width=w,
+                           num_inference_steps=n_steps, generator=gen,
+                           output="images")[0]
+        secs = time.time() - t0
+    out = out.convert("RGB")
+    if out.size != (w, h):
+        out = out.resize((w, h), Image.LANCZOS)
+    if _edit_flagged_nsfw(out):
+        raise ValueError("blocked_nsfw")
+    if keep:
+        final, frac, restored = preserve_unchanged(orig, src, out)
+    else:
+        final, frac, restored = out, None, False
+    logger.info("instruct edit in %.1fs (%s, %dx%d from %dx%d, steps=%d, changed=%s, restored=%s)",
+                secs, key, w, h, ow, oh, n_steps,
+                "n/a" if frac is None else f"{frac:.1%}", restored)
+    image_id = f"img_{uuid.uuid4().hex[:10]}"
+    path = os.path.join(OUT_DIR, image_id + ".png")
+    final.save(path)
+    info = {"model": key, "seconds": round(secs, 1), "steps": n_steps,
+            "changed": None if frac is None else round(frac, 4), "restored": restored}
+    return image_id, path, info
+
+
 def publish_tts(text, source=None):
     payload = {"text": text}
     if source:
@@ -614,6 +871,15 @@ def config_snapshot():
         "outpaint_amount": round(float(CFG["outpaint_amount"]), 2),
         "line_lock": bool(CFG["line_lock"]),
         "ready": READY.is_set(),
+        # instruct-edit-v1
+        "edit_engine": CFG["edit_engine"],
+        "edit_models": [{"key": k, "label": v["label"]} for k, v in EDIT_MODELS.items()],
+        "edit_model": CFG["edit_model"],
+        "edit_steps": cur_edit_steps(),
+        "edit_size": int(CFG["edit_size"]),
+        "edit_sizes": list(EDIT_SIZES),
+        "preserve": bool(CFG["preserve"]),
+        "edit_loaded": _edit_pipe_key,
     }
 
 
@@ -660,7 +926,32 @@ def apply_config(patch):
                 pass
         if "line_lock" in patch and patch["line_lock"] is not None:
             CFG["line_lock"] = bool(patch["line_lock"])
+        # instruct-edit-v1
+        edit_switched = False
+        if patch.get("edit_engine") in ("flux", "sd"):
+            CFG["edit_engine"] = patch["edit_engine"]
+        if patch.get("edit_model") in EDIT_MODELS and patch["edit_model"] != CFG["edit_model"]:
+            CFG["edit_model"] = patch["edit_model"]
+            CFG["edit_steps"] = None          # new model -> its own default steps
+            edit_switched = True
+        if "edit_steps" in patch:
+            try:
+                CFG["edit_steps"] = None if patch["edit_steps"] in (None, "", 0) \
+                    else max(1, min(int(cur_edit_model()["max_steps"]), int(patch["edit_steps"])))
+            except (TypeError, ValueError):
+                pass
+        if "edit_size" in patch:
+            try:
+                if int(patch["edit_size"]) in EDIT_SIZES:
+                    CFG["edit_size"] = int(patch["edit_size"])
+            except (TypeError, ValueError):
+                pass
+        if "preserve" in patch and patch["preserve"] is not None:
+            CFG["preserve"] = bool(patch["preserve"])
         save_config()
+    if edit_switched and _edit_pipe_key is not None and _edit_pipe_key != CFG["edit_model"]:
+        # free the old one now; the new one loads on the next edit
+        threading.Thread(target=unload_edit_pipe, daemon=True).start()
     if reload_needed:
         reload_async()
     return config_snapshot(), reload_needed
@@ -924,7 +1215,7 @@ class Handler(BaseHTTPRequestHandler):
             logger.info("Served outpaint %s -> %s", image_id, url)
             return
 
-        if parsed.path != "/edit":
+        if parsed.path not in ("/edit", "/instruct"):
             self.send_error(404); return
 
         q = parse_qs(parsed.query)
@@ -935,6 +1226,46 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(400, "no image body"); return
         if not prompt:
             self.send_error(400, "missing prompt"); return
+
+        # instruct-edit-v1: /instruct always, /edit when the engine is "flux".
+        # (/edit's steps come from the SD steps slider, so they're ignored here.)
+        engine = (q.get("engine", [""])[0] or CFG["edit_engine"]).strip().lower()
+        if parsed.path == "/instruct" or engine == "flux":
+            def _qv(name):
+                v = (q.get(name, [""])[0] or "").strip()
+                return v or None
+            pres = _qv("preserve")
+            try:
+                image_id, path, info = generate_instruct(
+                    prompt, body,
+                    steps=_qv("steps") if parsed.path == "/instruct" else None,
+                    model_key=_qv("model"),
+                    preserve=None if pres is None else pres.lower() in ("1", "true", "yes", "on"),
+                    size=_qv("size"), seed=_qv("seed"))
+            except ValueError as ve:
+                if str(ve) == "blocked_nsfw":
+                    self.send_error(403, "blocked by safety filter"); return
+                self.send_error(400, str(ve)); return
+            except Exception as e:
+                logger.exception("instruct edit failed: %s", e)
+                self.send_error(500, re.sub(r"[^\x20-\x7e]", " ", f"edit failed: {e}")[:200]); return
+            try:
+                with open(path, "rb") as f:
+                    data = f.read()
+            except OSError:
+                self.send_error(500); return
+            url = f"http://{HOST_ADDR}:{HTTP_PORT}/img/{image_id}.png"
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("X-Image-Url", url)
+            self.send_header("X-Edit-Info", json.dumps(info))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+            logger.info("Served instruct edit %s -> %s %s", image_id, url, info)
+            return
+
         try:
             image_id, path = generate_img2img(prompt, body, strength_raw, steps_raw)
         except ValueError as ve:

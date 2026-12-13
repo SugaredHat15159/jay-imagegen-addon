@@ -1,7 +1,7 @@
-# JAY Image Generation Addon — SD-Turbo / LCM. Author: Alex Stan.
+# JAY Image Generation Addon — SD / LCM generation + FLUX Klein editing (CPU). Author: Alex Stan.
 FROM python:3.11-slim
 WORKDIR /app
-RUN pip install --no-cache-dir torch==2.4.1 --index-url https://download.pytorch.org/whl/cpu
+RUN pip install --no-cache-dir torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY run_imagegen.py .

@@ -14,6 +14,17 @@ after a short TTL so storage never grows.
 
 **Safety filter is configurable:** Block NSFW or allow it, by editing a bool in the code.
 
+**Plus instruction editing (FLUX Klein):** attach an image, type what to change
+("make the car red", "add a hat"), and only that part changes.
+
+- **FLUX.2 Klein 4B** (default) — 4 steps, a few minutes on CPU, ~16 GB RAM
+- **FLUX.3 Klein** — 16 steps, roughly 10–15 min on CPU, ~20 GB RAM, best quality
+  (gated on Hugging Face: accept the licence, then set `HF_TOKEN` in `.env`)
+
+After the model runs, every pixel it didn't really change is pasted back from your
+original upload at full resolution, so untouched areas stay pixel-identical. If most
+of the picture changed (e.g. "make it night"), the model's output is kept as-is.
+
 ---
 
 ## What it does
@@ -122,6 +133,30 @@ want to override the model ID, you can still set `IMAGE_MODEL` in the `.env`
 and it will be used; otherwise the defaults are chosen based on `USE_LCM`.
 
 ---
+
+## Image editing settings
+
+Pick the edit model, working size and "keep unchanged areas" in the dashboard's
+**Image Gen** tab (persisted), or set defaults in `.env`:
+
+| Variable             | Default  | Meaning                                                        |
+|----------------------|----------|----------------------------------------------------------------|
+| `EDIT_ENGINE`        | `flux`   | `flux` = instruction edit, `sd` = the old SD img2img.          |
+| `EDIT_MODEL_KEY`     | `klein2` | `klein2` (FLUX.2 Klein 4B) or `klein3` (FLUX.3 Klein).         |
+| `EDIT_SIZE`          | `768`    | Long side the model works at: 512 / 640 / 768 / 1024.          |
+| `EDIT_PRESERVE`      | `true`   | Paste unchanged pixels back from the original.                 |
+| `PRESERVE_THRESHOLD` | `20`     | How different (0–255) a pixel must be to count as changed.     |
+| `PRESERVE_MAX_FRAC`  | `0.6`    | Above this changed fraction it's a global edit: no restore.    |
+| `EDIT_DTYPE`         | `bfloat16` | Weights dtype (`float32` needs ~2x the RAM).                 |
+| `HF_TOKEN`           | —        | Needed only for FLUX.3 Klein (gated repo).                     |
+
+Only one FLUX model is kept in RAM at a time; switching frees the old one. The
+first edit with each model downloads it (~16–20 GB) into the `imagegen_models`
+volume.
+
+HTTP: `POST /instruct?prompt=...&model=klein2|klein3&size=768&steps=&preserve=1&seed=`
+with the raw image as the body. `POST /edit` uses the same engine when
+`EDIT_ENGINE=flux`.
 
 ## How it plugs into JAY
 

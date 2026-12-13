@@ -1,8 +1,11 @@
-# JAY Image Generation Addon — CPU models (SD-Turbo / LCM)
-# Versions tuned for CPU inference, single-flight generation
+# JAY Image Generation Addon — CPU inference, single-flight generation.
+# diffusers 0.43 is the first release with both FLUX.2 Klein (Flux2KleinPipeline)
+# and FLUX.3 Klein (modular pipeline), and it still runs the SD / LCM pipelines.
 paho-mqtt>=2.0.0
 numpy
-diffusers==0.31.0    # Supports both SD and LCM models
-transformers==4.44.2
-accelerate==0.34.2
+diffusers==0.43.0
+transformers==5.27.1
+accelerate==1.16.0
+safetensors>=0.8.0
+sentencepiece
 pillow
